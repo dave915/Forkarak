@@ -37,6 +37,8 @@ pub(super) struct GitUi {
     load_request: u64,
     completions: HashMap<PathBuf, GitCompletion>,
     history: HashMap<PathBuf, VecDeque<history::GitRecord>>,
+    // Independent of transient reader/analysis state and the bounded history.
+    failures: HashMap<PathBuf, history::GitRecord>,
     job_id: u64,
     started: Option<std::time::Instant>,
     progress: Option<pokarak_core::operations::OperationProgress>,
@@ -236,12 +238,14 @@ impl Pokarak {
         cx.spawn_in(window, async move |view, cx| {
             let (result, snapshot, unchanged) = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if !activity::job_matches(&this.git_ui, &root, job_id) { return; }
+                if !activity::job_matches(&this.git_ui, &root, job_id) {
+                    return;
+                }
                 this.drain_git_progress(window, cx);
                 this.git_ui.progress = None;
                 this.git_ui.busy = None;
                 this.git_ui.started = None;
-                history::finish(&mut this.git_ui.history, &root, job_id, &result);
+                this.git_ui.finish_worktree_job(&root, job_id, &result);
                 this.git_ui.cancellation = None;
                 if !unchanged && this.current.as_ref() == Some(&root) {
                     this.stop_analysis(cx);
@@ -264,9 +268,11 @@ impl Pokarak {
                         ),
                         error: None,
                     },
-                    Err(error) => GitCompletion {
+                    Err(_) => GitCompletion {
                         status: format!("{label} 실패 — {}", root.display()),
-                        error: Some(format!("{label}\n워크트리: {}\n{error:#}\n\n{}\nGit 작업 기록에서 전체 출력을 확인하세요.", root.display(), history::classified_help(pokarak_core::operations::errors::classify(&error)).message)),
+                        // The persistent Git failure notice and output dialog own
+                        // the diagnostics. Reader refreshes may clear self.error.
+                        error: None,
                     },
                 };
                 if let Err(error) = &snapshot {
@@ -323,6 +329,18 @@ impl Pokarak {
                 this.commit_job_finished(&root, succeeded, window, cx);
                 this.refresh_workflow_status(window, cx);
                 this.update_git_live_editor(window, cx);
+                // Never interrupt a different worktree or replace an open dialog.
+                // A live output dialog already updates to failed on completion.
+                if !succeeded
+                    && this.current.as_ref() == Some(&root)
+                    && this.opening_path.is_none()
+                    && window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && let Some(record) = this.git_ui.failures.get(&root).cloned()
+                    && record.id == job_id
+                {
+                    this.show_git_output(root.clone(), record, window, cx);
+                }
                 cx.notify();
             });
         })

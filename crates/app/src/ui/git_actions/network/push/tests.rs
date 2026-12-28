@@ -124,8 +124,58 @@ fn publish_and_sidebar_push_use_the_selected_branch_destination() {
     else {
         panic!("expected the explicit Push confirmation");
     };
-    ops.execute_push_preview(&preview, confirmed.set_upstream)
-        .unwrap();
+    // Exercise the actual preview -> push path with a disposable local remote
+    // and a simulated auth diagnostic. No external server/credential is used.
+    use crate::ui::git_actions::{GitUi, history};
+    use std::os::unix::fs::PermissionsExt;
+    let hooks = directory.join("fixture-hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf '%s\\n' 'fatal: Authentication failed (test fixture)' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &root,
+        &[
+            "config",
+            "--local",
+            "core.hooksPath",
+            hooks.to_str().unwrap(),
+        ],
+    );
+    let mut ui = GitUi::default();
+    history::begin(&mut ui.history, ops.root(), 1, "Push");
+    let failure = ops.execute_push_preview(&preview, confirmed.set_upstream);
+    assert!(failure.is_err());
+    ui.finish_worktree_job(ops.root(), 1, &failure);
+    let notice = &ui.failures[ops.root()];
+    assert_eq!(notice.failure_summary(), "Push 실패 · 인증 실패");
+    assert!(
+        notice
+            .text(ops.root())
+            .contains("Authentication failed (test fixture)")
+    );
+    assert!(git(&bare, &["for-each-ref"]).is_empty());
+    assert!(ops.branch_sync().unwrap().upstream.is_none());
+    git(&root, &["config", "--local", "--unset", "core.hooksPath"]);
+
+    // Explicit user retry only: success must not hide the earlier failure.
+    let review = target.review(&ops, &repo.state, &repo.starts).unwrap();
+    let (ReviewSource::Operation(preview), Some(ReviewWrite::Push(confirmed))) =
+        (review.source, review.write)
+    else {
+        panic!("expected push review");
+    };
+    history::begin(&mut ui.history, ops.root(), 2, "Push");
+    let success = ops.execute_push_preview(&preview, confirmed.set_upstream);
+    assert!(success.is_ok());
+    ui.finish_worktree_job(ops.root(), 2, &success);
+    assert_eq!(ui.failures[ops.root()].id, 1);
+    ui.dismiss_failure(ops.root(), 1);
+    assert!(!ui.failures.contains_key(ops.root()));
     assert_eq!(
         git(&bare, &["for-each-ref", "--format=%(refname)"]),
         "refs/heads/feature/topic"

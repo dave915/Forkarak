@@ -104,6 +104,78 @@ pub(super) fn finish(
     record.truncated = truncated || stdout_cut || stderr_cut;
 }
 
+impl GitUi {
+    /// Retain the latest failure until an explicit dismissal, even after a
+    /// refresh, a later successful job, or eviction from the bounded history.
+    pub(super) fn finish_worktree_job(
+        &mut self,
+        root: &Path,
+        id: u64,
+        result: &anyhow::Result<OperationOutput>,
+    ) {
+        finish(&mut self.history, root, id, result);
+        if result.is_err()
+            && let Some(record) = self.history.get(root).and_then(|records| {
+                records
+                    .iter()
+                    .find(|r| r.id == id && r.status == Status::Failed)
+            })
+        {
+            self.failures.insert(root.to_owned(), record.clone());
+        }
+    }
+
+    pub(super) fn dismiss_failure(&mut self, root: &Path, id: u64) {
+        if self
+            .failures
+            .get(root)
+            .is_some_and(|record| record.id == id)
+        {
+            self.failures.remove(root);
+        }
+    }
+}
+
+impl GitRecord {
+    pub(super) fn failure_summary(&self) -> String {
+        use pokarak_core::operations::errors::ErrorKind;
+        let reason = match self.kind.unwrap_or(ErrorKind::Other) {
+            ErrorKind::Authentication => "인증 실패",
+            ErrorKind::FilesystemPermission => "파일 접근 권한 오류",
+            ErrorKind::RepositoryLock => "저장소 잠금 충돌",
+            ErrorKind::RejectedUpdate => "원격 업데이트 거절",
+            ErrorKind::Conflict => "변경사항 충돌",
+            ErrorKind::Cancelled => "작업 취소",
+            ErrorKind::Timeout => "시간 초과",
+            ErrorKind::Other => "Git 오류",
+        };
+        format!("{} 실패 · {reason}", self.label)
+    }
+
+    fn failure_guidance(&self) -> &'static str {
+        use pokarak_core::operations::errors::ErrorKind;
+        match self.kind.unwrap_or(ErrorKind::Other) {
+            ErrorKind::Authentication => {
+                "원격 저장소의 자격 증명, Git credential helper 또는 SSH 키/에이전트를 확인하고 다시 시도하세요."
+            }
+            ErrorKind::FilesystemPermission => {
+                "로컬 파일이나 폴더의 소유자 및 쓰기 권한을 확인하세요."
+            }
+            ErrorKind::RepositoryLock => {
+                "다른 Git 작업이 끝났는지 확인하세요. 잠금 파일을 임의로 삭제하지 마세요."
+            }
+            ErrorKind::RejectedUpdate => {
+                "Fetch 후 원격 변경과 서버 정책을 확인하세요. 강제 푸시는 자동 실행하지 않습니다."
+            }
+            ErrorKind::Conflict => "충돌 파일과 현재 진행 중인 Git 작업을 확인하세요.",
+            ErrorKind::Cancelled | ErrorKind::Timeout => {
+                "일부 단계가 완료됐을 수 있습니다. 저장소 상태를 확인한 뒤 다시 시도하세요."
+            }
+            ErrorKind::Other => error_help(&self.stderr).message,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HelpAction {
     Fetch,
@@ -249,6 +321,83 @@ impl Pokarak {
         .detach();
     }
 
+    pub(in crate::ui) fn render_git_failure(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.opening_path.is_some() {
+            return None;
+        }
+        let root = self.current.as_ref()?.clone();
+        let record = self.git_ui.failures.get(&root)?.clone();
+        let id = record.id;
+        let output_root = root.clone();
+        let output_record = record.clone();
+        let palette = Palette::new(cx);
+        Some(
+            div()
+                .id("git-failure-notice")
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(palette.rgb(LINE))
+                .bg(palette.rgb(PANEL))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.rgb(RED))
+                                .child(record.failure_summary()),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_text(12.))
+                                .text_color(palette.rgb(MUTED))
+                                .child(record.failure_guidance()),
+                        ),
+                )
+                .child(
+                    Button::new("git-failure-details")
+                        .label("오류 상세…")
+                        .small()
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            if app.current.as_ref() == Some(&output_root)
+                                && app
+                                    .git_ui
+                                    .failures
+                                    .get(&output_root)
+                                    .is_some_and(|r| r.id == id)
+                            {
+                                app.show_git_output(
+                                    output_root.clone(),
+                                    output_record.clone(),
+                                    w,
+                                    cx,
+                                );
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("git-failure-dismiss")
+                        .label("알림 닫기")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.git_ui.dismiss_failure(&root, id);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(in crate::ui) fn open_git_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.current.clone() else {
             return;
@@ -311,6 +460,14 @@ impl Pokarak {
                 .justify_end()
                 .gap_2()
                 .child(close_button());
+            let copy = current.text(&root);
+            buttons = buttons.child(
+                theme::action_button("git-output-copy", false)
+                    .label("출력 복사")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    }),
+            );
             let target = weak.clone();
             let back_root = root.clone();
             buttons = buttons.child(
@@ -379,7 +536,11 @@ impl Pokarak {
                 );
             }
             dialog
-                .title(format!("{} — Git 출력", record.label))
+                .title(if current.status == Status::Failed {
+                    current.failure_summary()
+                } else {
+                    format!("{} — Git 출력", record.label)
+                })
                 .width(ui_px(760.))
                 .margin_top(ui_px(16.))
                 .child(
@@ -387,7 +548,7 @@ impl Pokarak {
                         .v_flex()
                         .gap_2()
                         .when(current.status == Status::Failed, |body| {
-                            body.child(note(help.message))
+                            body.child(note(current.failure_guidance()))
                         })
                         .child(
                             Editor::new(&editor)
@@ -435,6 +596,57 @@ mod tests {
         finish(&mut history, a, 0, &Err(anyhow::anyhow!("evicted")));
         assert!(history[b][0].status == Status::Running);
     }
+    #[::core::prelude::v1::test]
+    fn git_failure_notice_is_classified_worktree_scoped_and_requires_dismissal() {
+        use super::GitUi;
+        let a = Path::new("/fixture/a");
+        let b = Path::new("/fixture/b");
+        let mut ui = GitUi::default();
+        begin(&mut ui.history, a, 1, "Push");
+        ui.finish_worktree_job(a, 1, &Err(anyhow::anyhow!("fatal: Authentication failed")));
+        let notice = &ui.failures[a];
+        assert_eq!(notice.failure_summary(), "Push 실패 · 인증 실패");
+        assert!(notice.failure_guidance().contains("credential helper"));
+        assert!(notice.text(a).contains("fatal: Authentication failed"));
+        assert!(!ui.failures.contains_key(b));
+
+        // Reader refresh consumes transient completions; it cannot erase a notice.
+        ui.completions.clear();
+        for id in 2..25 {
+            begin(&mut ui.history, a, id, "Fetch");
+            ui.finish_worktree_job(
+                a,
+                id,
+                &Ok(OperationOutput {
+                    root: a.into(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                }),
+            );
+        }
+        assert_eq!(ui.failures[a].id, 1);
+        assert!(ui.history[a].iter().all(|record| record.id != 1));
+        // A stale close action or a different worktree must not hide this notice.
+        ui.dismiss_failure(b, 1);
+        ui.dismiss_failure(a, 2);
+        assert!(ui.failures.contains_key(a));
+        begin(&mut ui.history, a, 25, "Pull");
+        ui.finish_worktree_job(a, 25, &Err(anyhow::anyhow!("non-fast-forward")));
+        ui.dismiss_failure(a, 1);
+        assert_eq!(
+            ui.failures[a].failure_summary(),
+            "Pull 실패 · 원격 업데이트 거절"
+        );
+        ui.dismiss_failure(a, 25);
+        assert!(!ui.failures.contains_key(a));
+        assert!(
+            ui.history[a]
+                .iter()
+                .any(|record| record.id == 25 && record.status == Status::Failed)
+        );
+    }
+
     #[::core::prelude::v1::test]
     fn output_limit_is_utf8_safe() {
         let (text, cut) = bounded(&"가".repeat(OUTPUT_LIMIT));

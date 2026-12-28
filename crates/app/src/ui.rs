@@ -2842,6 +2842,7 @@ impl Render for Pokarak {
             .on_action(cx.listener(|this,_:&ToggleCode,w,cx|{if this.git_history.active {this.toggle_history_code(w,cx)}else{let code=!this.session().map(|s|s.saved.code).unwrap_or(false);this.select_reader_mode(code,w,cx)}}))
             .child(self.render_toolbar(window, cx))
             .children(self.render_git_activity(cx))
+             .children(self.render_git_failure(cx))
             .children(self.render_repository_result(cx))
             .children(self.render_workflow_status(cx))
             .children(self.update_banner(cx))

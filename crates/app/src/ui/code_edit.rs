@@ -19,658 +19,6 @@ pub(super) struct FileKey {
     pub(super) path: PathBuf,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{CodeEdits, FileKey};
-    use crate::ui::draft_reconciliation::DraftComparison;
-    use std::{fs, path::Path, process::Command};
-
-    mod concurrency;
-    mod workspace;
-
-    fn state() -> (tempfile::TempDir, CodeEdits) {
-        let temp = tempfile::tempdir().unwrap();
-        let state = CodeEdits::load_from(temp.path().join("session/code-drafts.json"));
-        (temp, state)
-    }
-
-    fn edit(state: &mut CodeEdits, root: &Path, path: &Path, text: &str) {
-        let buffer = state
-            .buffers
-            .get_mut(&FileKey::new(root, path).unwrap())
-            .unwrap();
-        buffer.changed(text.into());
-    }
-
-    pub(super) fn comparison_fixture() -> (tempfile::TempDir, CodeEdits, std::path::PathBuf) {
-        let (temp, mut state) = state();
-        let root = temp.path().join("authored comparison 한글");
-        fs::create_dir(&root).unwrap();
-        git(&root, &["init", "-b", "main"]);
-        let root = root.canonicalize().unwrap();
-        fs::write(root.join("main.rs"), "original 😀\r\n").unwrap();
-        state.loaded(
-            &root,
-            Path::new("main.rs"),
-            "original 😀\r\n".into(),
-            true,
-            true,
-        );
-        edit(&mut state, &root, Path::new("main.rs"), "my draft 😀\r\n");
-        (temp, state, root)
-    }
-
-    #[test]
-    fn draft_reconciliation_rebases_expected_bytes_without_saving_disk() {
-        let (_temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        fs::write(root.join(path), "external 😀\r\n").unwrap();
-        state.loaded(&root, path, "external 😀\r\n".into(), true, true);
-        let comparison = DraftComparison::read(
-            root.clone(),
-            path.into(),
-            "original 😀\r\n".into(),
-            "my draft 😀\r\n".into(),
-        );
-        let fresh = pokarak_core::read_file(&root, path).unwrap();
-        let merged = "external + my draft 😀\r\n";
-        state.reconcile(&comparison, merged.into(), &fresh).unwrap();
-        let buffer = state.buffer(&root, path).unwrap();
-        assert_eq!(buffer.draft.expected, fresh);
-        assert_eq!(buffer.draft.text, merged);
-        assert!(buffer.dirty() && buffer.editing && !buffer.stale);
-        assert_eq!(fs::read(root.join(path)).unwrap(), fresh.as_bytes());
-        assert!(git(&root, &["ls-files", "--stage", "--", "main.rs"]).is_empty());
-        let restored = CodeEdits::load_from(state.storage.path.clone());
-        let restored = restored.buffer(&root, path).unwrap();
-        assert_eq!(restored.draft.expected, fresh);
-        assert_eq!(restored.draft.text, merged);
-        // Only the later explicit Save may change the working file.
-        pokarak_core::operations::save_file(&root, path, &fresh, merged).unwrap();
-        assert_eq!(fs::read(root.join(path)).unwrap(), merged.as_bytes());
-    }
-
-    #[test]
-    fn draft_reconciliation_rejects_second_disk_change_and_keeps_original_draft() {
-        let (_temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        fs::write(root.join(path), "external first\r\n").unwrap();
-        let comparison = DraftComparison::read(
-            root.clone(),
-            path.into(),
-            "original 😀\r\n".into(),
-            "my draft 😀\r\n".into(),
-        );
-        fs::write(root.join(path), "external second\r\n").unwrap();
-        let fresh = pokarak_core::read_file(&root, path).unwrap();
-        let error = state
-            .reconcile(&comparison, "retained result\r\n".into(), &fresh)
-            .unwrap_err();
-        assert!(error.contains("다시 변경"));
-        let buffer = state.buffer(&root, path).unwrap();
-        assert_eq!(buffer.draft.expected, "original 😀\r\n");
-        assert_eq!(buffer.draft.text, "my draft 😀\r\n");
-        assert_eq!(fs::read(root.join(path)).unwrap(), fresh.as_bytes());
-        // An explicit reread may adopt the new disk version after review.
-        let reloaded = DraftComparison::read(
-            root.clone(),
-            path.into(),
-            comparison.original,
-            comparison.draft,
-        );
-        state
-            .reconcile(&reloaded, "retained result\r\n".into(), &fresh)
-            .unwrap();
-        assert_eq!(
-            state.buffer(&root, path).unwrap().draft.text,
-            "retained result\r\n"
-        );
-    }
-
-    #[test]
-    fn draft_reconciliation_rejects_newer_input_and_isolates_other_worktree() {
-        let (temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        let other = temp.path().join("another worktree");
-        fs::create_dir(&other).unwrap();
-        git(&other, &["init", "-b", "main"]);
-        let other = other.canonicalize().unwrap();
-        fs::write(other.join(path), "other original\r\n").unwrap();
-        state.loaded(&other, path, "other original\r\n".into(), true, true);
-        edit(&mut state, &other, path, "other draft\r\n");
-        let comparison = DraftComparison::read(
-            root.clone(),
-            path.into(),
-            "original 😀\r\n".into(),
-            "my draft 😀\r\n".into(),
-        );
-        edit(&mut state, &root, path, "newer queued input\r\n");
-        assert!(
-            state
-                .reconcile(&comparison, "obsolete result\r\n".into(), "original 😀\r\n")
-                .is_err()
-        );
-        assert_eq!(
-            state.buffer(&root, path).unwrap().draft.text,
-            "newer queued input\r\n"
-        );
-        assert_eq!(
-            state.buffer(&other, path).unwrap().draft.text,
-            "other draft\r\n"
-        );
-        assert_eq!(
-            state.buffer(&other, path).unwrap().draft.expected,
-            "other original\r\n"
-        );
-    }
-
-    #[test]
-    fn draft_reconciliation_storage_or_missing_disk_failure_keeps_baseline() {
-        let (_temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        fs::write(root.join(path), "external\r\n").unwrap();
-        let comparison = DraftComparison::read(
-            root.clone(),
-            path.into(),
-            "original 😀\r\n".into(),
-            "my draft 😀\r\n".into(),
-        );
-        fs::create_dir_all(&state.storage.path).unwrap(); // Block atomic checkpoint.
-        assert!(
-            state
-                .reconcile(&comparison, "merged\r\n".into(), "external\r\n")
-                .is_err()
-        );
-        assert_eq!(
-            state.buffer(&root, path).unwrap().draft.expected,
-            "original 😀\r\n"
-        );
-        assert_eq!(
-            state.buffer(&root, path).unwrap().draft.text,
-            "my draft 😀\r\n"
-        );
-        fs::remove_file(root.join(path)).unwrap();
-        let missing = DraftComparison::read(
-            root.clone(),
-            path.into(),
-            comparison.original,
-            comparison.draft,
-        );
-        assert!(state.reconcile(&missing, "merged\r\n".into(), "").is_err());
-        assert_eq!(
-            state.buffer(&root, path).unwrap().draft.text,
-            "my draft 😀\r\n"
-        );
-    }
-
-    #[test]
-    fn drafts_are_isolated_by_worktree_and_path() {
-        let (_temp, mut state) = state();
-        let first = Path::new("/fixture/worktree-one");
-        let second = Path::new("/fixture/worktree-two");
-        let path = Path::new("src/Main.kt");
-        state.loaded(first, path, "one".into(), true, true);
-        state.loaded(second, path, "two".into(), true, true);
-        state.loaded(first, Path::new("other.kt"), "other".into(), true, true);
-        edit(&mut state, first, path, "draft");
-        assert!(state.dirty(first, path));
-        assert!(!state.dirty(second, path));
-        assert!(!state.dirty(first, Path::new("other.kt")));
-        assert_eq!(state.loaded(first, path, "one".into(), true, true), "draft");
-        assert_eq!(state.loaded(second, path, "two".into(), true, true), "two");
-    }
-
-    #[test]
-    fn refresh_that_started_before_typing_does_not_replace_dirty_buffer() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        state.loaded(root, path, "disk before refresh".into(), true, true);
-        assert!(state.editing(root, path));
-        // Keystroke arrives while the load is in flight.
-        edit(&mut state, root, path, "unsaved 😀\r\n");
-        assert_eq!(
-            state.loaded(root, path, "external edit".into(), true, true),
-            "unsaved 😀\r\n"
-        );
-        let buffer = state.buffer(root, path).unwrap();
-        assert_eq!(buffer.draft.expected, "disk before refresh");
-        assert!(buffer.stale && buffer.editing && buffer.dirty());
-        // Repeated refreshes must not reset the expected version to new disk.
-        assert_eq!(
-            state.loaded(root, path, "another external edit".into(), true, true),
-            "unsaved 😀\r\n"
-        );
-        assert_eq!(
-            state.buffer(root, path).unwrap().draft.expected,
-            "disk before refresh"
-        );
-    }
-
-    #[test]
-    fn clean_direct_editor_adopts_external_change_without_a_phantom_conflict() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        state.loaded(root, path, "original".into(), true, true);
-        edit(&mut state, root, path, "original");
-        assert_eq!(
-            state.loaded(root, path, "external".into(), true, true),
-            "external"
-        );
-        assert!(!state.buffer(root, path).unwrap().stale);
-        assert!(state.editing(root, path));
-        assert!(!state.dirty(root, path));
-    }
-
-    #[test]
-    fn restoring_original_bytes_cleans_all_draft_consumers_and_late_checkpoints() {
-        let (_temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        // Exercise exact BOM, Unicode, CRLF/mixed newlines and final-newline policy.
-        for original in [
-            "\u{feff}한글 😀\r\nnext\n",
-            "no final newline 😀",
-            "",
-            "\r\n",
-        ] {
-            state.buffers.clear();
-            fs::write(root.join(path), original).unwrap();
-            let disk = pokarak_core::read_file(&root, path).unwrap();
-            state.loaded(&root, path, disk, true, true);
-            assert!(state.can_edit(&root, path)); // No activation action.
-            let index_before = git(&root, &["ls-files", "--stage", "--", "main.rs"]);
-            edit(&mut state, &root, path, &format!("{original}typed"));
-            assert!(state.dirty(&root, path));
-            assert_eq!(
-                state.buffer(&root, path).unwrap().status(),
-                "미저장 편집 · ⌘S 저장"
-            );
-            assert_eq!(state.buffer(&root, path).unwrap().save_label(), "● 저장");
-            state.persist().unwrap();
-            let older = state.drafts();
-            let old_generation = state.generation;
-            // Undo and a manual full-byte restoration both reach this Change path.
-            edit(&mut state, &root, path, original);
-            assert!(!state.dirty(&root, path));
-            assert!(state.can_edit(&root, path)); // Clean still accepts typing.
-            assert!(state.retained_text(&root, path).is_none());
-            assert!(state.analysis_drafts(&root).is_empty());
-            assert!(!state.has_draft_under(&root, path));
-            assert!(state.drafts().is_empty());
-            let buffer = state.buffer(&root, path).unwrap();
-            assert!(!buffer.stale && buffer.error.is_none());
-            assert_eq!(buffer.save_label(), "저장");
-            assert_eq!(buffer.status(), "파일 저장됨");
-            state.persist().unwrap();
-            state
-                .storage
-                .checkpoint(old_generation, &older, None)
-                .unwrap();
-            assert!(
-                CodeEdits::load_from(state.storage.path.clone())
-                    .buffers
-                    .is_empty()
-            );
-            assert_eq!(fs::read(root.join(path)).unwrap(), original.as_bytes());
-            assert_eq!(
-                git(&root, &["ls-files", "--stage", "--", "main.rs"]),
-                index_before
-            );
-        }
-    }
-
-    #[test]
-    fn restoring_original_does_not_hide_a_real_external_conflict() {
-        let (_temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        fs::write(root.join(path), "external\r\n").unwrap();
-        state.loaded(&root, path, "external\r\n".into(), true, true);
-        edit(&mut state, &root, path, "original 😀\r\n");
-        assert!(!state.dirty(&root, path));
-        assert!(state.stale(&root, path));
-        assert!(state.drafts().is_empty());
-        assert_eq!(
-            state.loaded(&root, path, "external\r\n".into(), true, true),
-            "external\r\n"
-        );
-        assert!(!state.stale(&root, path));
-        assert!(state.can_edit(&root, path));
-    }
-
-    #[test]
-    fn unavailable_binary_and_historical_sources_cannot_reactivate_retained_input() {
-        let (_temp, mut state, root) = comparison_fixture();
-        let path = Path::new("main.rs");
-        // Deleted/unreadable retains actual edits, but never allows new typing.
-        state.loaded(&root, path, "original 😀\r\n".into(), false, true);
-        assert!(state.dirty(&root, path));
-        assert!(!state.can_edit(&root, path));
-        state.loaded(&root, path, "binary\0data".into(), true, true);
-        assert!(!state.can_edit(&root, path));
-        state.loaded(&root, path, "historic\n".into(), true, false);
-        assert!(state.dirty(&root, path));
-        assert!(!state.can_edit(&root, path));
-        state.loaded(&root, path, "original 😀\r\n".into(), true, true);
-        assert!(state.can_edit(&root, path));
-        assert_eq!(
-            state.buffer(&root, path).unwrap().draft.text,
-            "my draft 😀\r\n"
-        );
-    }
-
-    #[test]
-    fn legacy_clean_checkpoint_is_not_restored_as_a_draft() {
-        let (_temp, state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        let draft = super::Draft {
-            key: FileKey::new(root, path).unwrap(),
-            expected: "unchanged\r\n".into(),
-            text: "unchanged\r\n".into(),
-        };
-        fs::create_dir_all(state.storage.path.parent().unwrap()).unwrap();
-        fs::write(&state.storage.path, serde_json::to_vec(&[draft]).unwrap()).unwrap();
-        let mut restored = CodeEdits::load_from(state.storage.path.clone());
-        assert!(restored.buffers.is_empty());
-        restored.loaded(root, path, "unchanged\r\n".into(), true, true);
-        assert!(restored.can_edit(root, path));
-        assert!(!restored.dirty(root, path));
-    }
-
-    #[test]
-    fn externally_deleted_or_unreadable_file_keeps_its_draft() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        state.loaded(root, path, "original".into(), true, true);
-        edit(&mut state, root, path, "unsaved");
-        let fallback = state.retained_text(root, path).unwrap();
-        assert_eq!(state.loaded(root, path, fallback, false, true), "unsaved");
-        assert!(state.buffer(root, path).unwrap().stale);
-        assert!(state.dirty(root, path));
-    }
-
-    #[test]
-    fn historical_deleted_binary_and_external_previews_do_not_enable_editing() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        assert_eq!(
-            state.loaded(root, path, "old commit".into(), true, false),
-            "old commit"
-        );
-        assert!(state.buffer(root, path).is_none());
-        state.loaded(root, path, "working file".into(), true, true);
-        edit(&mut state, root, path, "working file");
-        // Previously live, now a historical deletion preview.
-        state.loaded(root, path, "old commit".into(), false, false);
-        assert!(!state.editing(root, path));
-        assert!(state.buffer(root, path).is_none());
-        state.loaded(
-            root,
-            Path::new("/outside/dependency.rs"),
-            "dependency".into(),
-            true,
-            true,
-        );
-        assert!(
-            state
-                .buffer(root, Path::new("/outside/dependency.rs"))
-                .is_none()
-        );
-        assert!(FileKey::new(root, Path::new("../escape")).is_none());
-    }
-
-    #[test]
-    fn restarting_restores_exact_drafts_and_reenables_input_after_disk_validation() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("src/한글.kt");
-        state.loaded(root, path, "class A {}\r\n".into(), true, true);
-        state.loaded(root, Path::new("clean.rs"), "clean".into(), true, true);
-        edit(&mut state, root, path, "class 한글 { val x = \"😀\" }\r\n");
-        state.persist().unwrap();
-        let storage = state.storage.path.clone();
-        drop(state); // Reader entities and all project sessions can be gone.
-        let mut restored = CodeEdits::load_from(storage);
-        assert_eq!(restored.buffers.len(), 1);
-        assert!(!restored.editing(root, path)); // Revalidate the working file first.
-        assert_eq!(
-            restored.loaded(root, path, "class A {}\r\n".into(), true, true),
-            "class 한글 { val x = \"😀\" }\r\n"
-        );
-        assert_eq!(
-            restored.buffer(root, path).unwrap().draft.expected,
-            "class A {}\r\n"
-        );
-        assert!(restored.editing(root, path)); // No Edit activation, even after restart.
-        // A restored draft must also survive an external refresh.
-        assert_eq!(
-            restored.loaded(root, path, "external".into(), true, true),
-            "class 한글 { val x = \"😀\" }\r\n"
-        );
-        assert!(restored.buffer(root, path).unwrap().stale);
-    }
-
-    #[test]
-    fn successful_save_keeps_any_newer_input_dirty() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        state.loaded(root, path, "original".into(), true, true);
-        edit(&mut state, root, path, "submitted");
-        state
-            .buffers
-            .get_mut(&FileKey::new(root, path).unwrap())
-            .unwrap()
-            .saving = true;
-        edit(&mut state, root, path, "newer queued input");
-        let buffer = state
-            .buffers
-            .get_mut(&FileKey::new(root, path).unwrap())
-            .unwrap();
-        buffer.saved("submitted");
-        assert_eq!(buffer.draft.text, "newer queued input");
-        assert_eq!(buffer.draft.expected, "submitted");
-        assert!(buffer.dirty());
-        buffer.saved("newer queued input");
-        state.persist().unwrap();
-        assert!(
-            CodeEdits::load_from(state.storage.path.clone())
-                .buffers
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn old_background_checkpoint_cannot_overwrite_close_flush() {
-        let (_temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        state.loaded(root, path, "original".into(), true, true);
-        edit(&mut state, root, path, "older draft");
-        let older = state.drafts();
-        state.generation = 1; // Background checkpoint was scheduled.
-        edit(&mut state, root, path, "latest before close");
-        state.persist().unwrap(); // Generation 2, synchronous close flush.
-        state.storage.checkpoint(1, &older, None).unwrap(); // Older task starts late.
-        let restored = CodeEdits::load_from(state.storage.path.clone());
-        assert_eq!(
-            restored.buffer(root, path).unwrap().draft.text,
-            "latest before close"
-        );
-    }
-
-    #[test]
-    fn checkpoint_failure_keeps_memory_draft_and_can_be_retried() {
-        let (temp, mut state) = state();
-        let root = Path::new("/fixture/worktree");
-        let path = Path::new("main.rs");
-        fs::write(temp.path().join("session"), "blocking regular file").unwrap();
-        state.loaded(root, path, "original".into(), true, true);
-        edit(&mut state, root, path, "unsaved");
-        assert!(state.persist().is_err());
-        assert!(state.storage_error.is_some());
-        assert_eq!(state.buffer(root, path).unwrap().draft.text, "unsaved");
-        fs::remove_file(temp.path().join("session")).unwrap();
-        state.persist().unwrap();
-        assert!(state.storage_error.is_none());
-        assert_eq!(
-            CodeEdits::load_from(state.storage.path.clone())
-                .buffer(root, path)
-                .unwrap()
-                .draft
-                .text,
-            "unsaved"
-        );
-    }
-
-    #[test]
-    fn malformed_draft_storage_is_reported_and_never_overwritten() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = temp.path().join("code-drafts.json");
-        fs::write(&storage, b"unreadable previous draft").unwrap();
-        let mut state = CodeEdits::load_from(storage.clone());
-        assert!(state.unreadable_storage && state.storage_error.is_some());
-        assert!(state.persist().is_err());
-        assert_eq!(fs::read(&storage).unwrap(), b"unreadable previous draft");
-    }
-
-    // Authored temporary repository only; no user/global configuration, hooks,
-    // remotes, staging or commits are involved in either save path.
-    fn git(root: &Path, args: &[&str]) -> Vec<u8> {
-        let mut command = Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
-        }
-        let output = command
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args([
-                "--literal-pathspecs",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-C",
-            ])
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
-    }
-
-    #[test]
-    fn real_save_changes_only_working_file_and_external_conflict_retains_draft() {
-        let (temp, mut state) = state();
-        let root = temp.path().join("authored repository");
-        fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let path = Path::new("hello.rs");
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join(path), "before\r\n").unwrap();
-        // A separate session directory is outside the inspected repository.
-        assert!(!state.storage.path.starts_with(&root));
-        state.loaded(&root, path, "before\r\n".into(), true, true);
-        edit(&mut state, &root, path, "after 😀\r\n");
-        let draft = state.buffer(&root, path).unwrap().draft.clone();
-        let index_before = git(&root, &["ls-files", "--stage", "--", "hello.rs"]);
-        pokarak_core::operations::save_file(&root, path, &draft.expected, &draft.text).unwrap();
-        state
-            .buffers
-            .get_mut(&draft.key)
-            .unwrap()
-            .saved(&draft.text);
-        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "after 😀\r\n");
-        assert_eq!(
-            git(&root, &["ls-files", "--stage", "--", "hello.rs"]),
-            index_before
-        );
-        assert!(!state.dirty(&root, path));
-        edit(&mut state, &root, path, "unsaved next edit");
-        fs::write(root.join(path), "external writer").unwrap();
-        let draft = state.buffer(&root, path).unwrap().draft.clone();
-        assert!(
-            pokarak_core::operations::save_file(&root, path, &draft.expected, &draft.text).is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(root.join(path)).unwrap(),
-            "external writer"
-        );
-        assert!(state.dirty(&root, path));
-        assert_eq!(
-            state.loaded(&root, path, "external writer".into(), true, true),
-            "unsaved next edit"
-        );
-        fs::remove_file(root.join(path)).unwrap();
-        assert!(
-            pokarak_core::operations::save_file(&root, path, &draft.expected, &draft.text).is_err()
-        );
-        state.persist().unwrap();
-        assert_eq!(
-            CodeEdits::load_from(state.storage.path.clone())
-                .buffer(&root, path)
-                .unwrap()
-                .draft
-                .text,
-            "unsaved next edit"
-        );
-        assert!(git(&root, &["ls-files", "--stage", "--", "hello.rs"]).is_empty());
-        assert!(!root.join(".git/refs/heads/main").exists());
-    }
-    #[test]
-    fn folder_move_guard_keeps_dirty_descendants_and_isolates_worktree() {
-        let (_temp, mut state, root) = comparison_fixture();
-        std::fs::create_dir(root.join("src")).unwrap();
-        std::fs::write(root.join("src/dirty.rs"), "disk\n").unwrap();
-        std::fs::write(root.join("src/clean.rs"), "clean\n").unwrap();
-        state.loaded(
-            &root,
-            Path::new("src/dirty.rs"),
-            "disk\n".into(),
-            true,
-            true,
-        );
-        state.loaded(
-            &root,
-            Path::new("src/clean.rs"),
-            "clean\n".into(),
-            true,
-            true,
-        );
-        edit(
-            &mut state,
-            &root,
-            Path::new("src/dirty.rs"),
-            "retained draft\n",
-        );
-        assert!(state.has_draft_under(&root, Path::new("src")));
-        assert!(!state.has_draft_under(&root.join("other"), Path::new("src")));
-        assert!(!state.has_draft_under(&root, Path::new("src/clean.rs")));
-        state.forget_clean_under(&root, Path::new("src"));
-        assert_eq!(
-            state
-                .buffer(&root, Path::new("src/dirty.rs"))
-                .unwrap()
-                .draft
-                .text,
-            "retained draft\n"
-        );
-        assert!(state.buffer(&root, Path::new("src/clean.rs")).is_none());
-        assert_eq!(
-            std::fs::read_to_string(root.join("src/dirty.rs")).unwrap(),
-            "disk\n"
-        );
-    }
-}
-
 impl FileKey {
     pub(super) fn new(root: &Path, path: &Path) -> Option<Self> {
         let path = if path.is_absolute() {
@@ -1714,5 +1062,657 @@ impl Pokarak {
                 }))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodeEdits, FileKey};
+    use crate::ui::draft_reconciliation::DraftComparison;
+    use std::{fs, path::Path, process::Command};
+
+    mod concurrency;
+    mod workspace;
+
+    fn state() -> (tempfile::TempDir, CodeEdits) {
+        let temp = tempfile::tempdir().unwrap();
+        let state = CodeEdits::load_from(temp.path().join("session/code-drafts.json"));
+        (temp, state)
+    }
+
+    fn edit(state: &mut CodeEdits, root: &Path, path: &Path, text: &str) {
+        let buffer = state
+            .buffers
+            .get_mut(&FileKey::new(root, path).unwrap())
+            .unwrap();
+        buffer.changed(text.into());
+    }
+
+    pub(super) fn comparison_fixture() -> (tempfile::TempDir, CodeEdits, std::path::PathBuf) {
+        let (temp, mut state) = state();
+        let root = temp.path().join("authored comparison 한글");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("main.rs"), "original 😀\r\n").unwrap();
+        state.loaded(
+            &root,
+            Path::new("main.rs"),
+            "original 😀\r\n".into(),
+            true,
+            true,
+        );
+        edit(&mut state, &root, Path::new("main.rs"), "my draft 😀\r\n");
+        (temp, state, root)
+    }
+
+    #[test]
+    fn draft_reconciliation_rebases_expected_bytes_without_saving_disk() {
+        let (_temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        fs::write(root.join(path), "external 😀\r\n").unwrap();
+        state.loaded(&root, path, "external 😀\r\n".into(), true, true);
+        let comparison = DraftComparison::read(
+            root.clone(),
+            path.into(),
+            "original 😀\r\n".into(),
+            "my draft 😀\r\n".into(),
+        );
+        let fresh = pokarak_core::read_file(&root, path).unwrap();
+        let merged = "external + my draft 😀\r\n";
+        state.reconcile(&comparison, merged.into(), &fresh).unwrap();
+        let buffer = state.buffer(&root, path).unwrap();
+        assert_eq!(buffer.draft.expected, fresh);
+        assert_eq!(buffer.draft.text, merged);
+        assert!(buffer.dirty() && buffer.editing && !buffer.stale);
+        assert_eq!(fs::read(root.join(path)).unwrap(), fresh.as_bytes());
+        assert!(git(&root, &["ls-files", "--stage", "--", "main.rs"]).is_empty());
+        let restored = CodeEdits::load_from(state.storage.path.clone());
+        let restored = restored.buffer(&root, path).unwrap();
+        assert_eq!(restored.draft.expected, fresh);
+        assert_eq!(restored.draft.text, merged);
+        // Only the later explicit Save may change the working file.
+        pokarak_core::operations::save_file(&root, path, &fresh, merged).unwrap();
+        assert_eq!(fs::read(root.join(path)).unwrap(), merged.as_bytes());
+    }
+
+    #[test]
+    fn draft_reconciliation_rejects_second_disk_change_and_keeps_original_draft() {
+        let (_temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        fs::write(root.join(path), "external first\r\n").unwrap();
+        let comparison = DraftComparison::read(
+            root.clone(),
+            path.into(),
+            "original 😀\r\n".into(),
+            "my draft 😀\r\n".into(),
+        );
+        fs::write(root.join(path), "external second\r\n").unwrap();
+        let fresh = pokarak_core::read_file(&root, path).unwrap();
+        let error = state
+            .reconcile(&comparison, "retained result\r\n".into(), &fresh)
+            .unwrap_err();
+        assert!(error.contains("다시 변경"));
+        let buffer = state.buffer(&root, path).unwrap();
+        assert_eq!(buffer.draft.expected, "original 😀\r\n");
+        assert_eq!(buffer.draft.text, "my draft 😀\r\n");
+        assert_eq!(fs::read(root.join(path)).unwrap(), fresh.as_bytes());
+        // An explicit reread may adopt the new disk version after review.
+        let reloaded = DraftComparison::read(
+            root.clone(),
+            path.into(),
+            comparison.original,
+            comparison.draft,
+        );
+        state
+            .reconcile(&reloaded, "retained result\r\n".into(), &fresh)
+            .unwrap();
+        assert_eq!(
+            state.buffer(&root, path).unwrap().draft.text,
+            "retained result\r\n"
+        );
+    }
+
+    #[test]
+    fn draft_reconciliation_rejects_newer_input_and_isolates_other_worktree() {
+        let (temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        let other = temp.path().join("another worktree");
+        fs::create_dir(&other).unwrap();
+        git(&other, &["init", "-b", "main"]);
+        let other = other.canonicalize().unwrap();
+        fs::write(other.join(path), "other original\r\n").unwrap();
+        state.loaded(&other, path, "other original\r\n".into(), true, true);
+        edit(&mut state, &other, path, "other draft\r\n");
+        let comparison = DraftComparison::read(
+            root.clone(),
+            path.into(),
+            "original 😀\r\n".into(),
+            "my draft 😀\r\n".into(),
+        );
+        edit(&mut state, &root, path, "newer queued input\r\n");
+        assert!(
+            state
+                .reconcile(&comparison, "obsolete result\r\n".into(), "original 😀\r\n")
+                .is_err()
+        );
+        assert_eq!(
+            state.buffer(&root, path).unwrap().draft.text,
+            "newer queued input\r\n"
+        );
+        assert_eq!(
+            state.buffer(&other, path).unwrap().draft.text,
+            "other draft\r\n"
+        );
+        assert_eq!(
+            state.buffer(&other, path).unwrap().draft.expected,
+            "other original\r\n"
+        );
+    }
+
+    #[test]
+    fn draft_reconciliation_storage_or_missing_disk_failure_keeps_baseline() {
+        let (_temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        fs::write(root.join(path), "external\r\n").unwrap();
+        let comparison = DraftComparison::read(
+            root.clone(),
+            path.into(),
+            "original 😀\r\n".into(),
+            "my draft 😀\r\n".into(),
+        );
+        fs::create_dir_all(&state.storage.path).unwrap(); // Block atomic checkpoint.
+        assert!(
+            state
+                .reconcile(&comparison, "merged\r\n".into(), "external\r\n")
+                .is_err()
+        );
+        assert_eq!(
+            state.buffer(&root, path).unwrap().draft.expected,
+            "original 😀\r\n"
+        );
+        assert_eq!(
+            state.buffer(&root, path).unwrap().draft.text,
+            "my draft 😀\r\n"
+        );
+        fs::remove_file(root.join(path)).unwrap();
+        let missing = DraftComparison::read(
+            root.clone(),
+            path.into(),
+            comparison.original,
+            comparison.draft,
+        );
+        assert!(state.reconcile(&missing, "merged\r\n".into(), "").is_err());
+        assert_eq!(
+            state.buffer(&root, path).unwrap().draft.text,
+            "my draft 😀\r\n"
+        );
+    }
+
+    #[test]
+    fn drafts_are_isolated_by_worktree_and_path() {
+        let (_temp, mut state) = state();
+        let first = Path::new("/fixture/worktree-one");
+        let second = Path::new("/fixture/worktree-two");
+        let path = Path::new("src/Main.kt");
+        state.loaded(first, path, "one".into(), true, true);
+        state.loaded(second, path, "two".into(), true, true);
+        state.loaded(first, Path::new("other.kt"), "other".into(), true, true);
+        edit(&mut state, first, path, "draft");
+        assert!(state.dirty(first, path));
+        assert!(!state.dirty(second, path));
+        assert!(!state.dirty(first, Path::new("other.kt")));
+        assert_eq!(state.loaded(first, path, "one".into(), true, true), "draft");
+        assert_eq!(state.loaded(second, path, "two".into(), true, true), "two");
+    }
+
+    #[test]
+    fn refresh_that_started_before_typing_does_not_replace_dirty_buffer() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        state.loaded(root, path, "disk before refresh".into(), true, true);
+        assert!(state.editing(root, path));
+        // Keystroke arrives while the load is in flight.
+        edit(&mut state, root, path, "unsaved 😀\r\n");
+        assert_eq!(
+            state.loaded(root, path, "external edit".into(), true, true),
+            "unsaved 😀\r\n"
+        );
+        let buffer = state.buffer(root, path).unwrap();
+        assert_eq!(buffer.draft.expected, "disk before refresh");
+        assert!(buffer.stale && buffer.editing && buffer.dirty());
+        // Repeated refreshes must not reset the expected version to new disk.
+        assert_eq!(
+            state.loaded(root, path, "another external edit".into(), true, true),
+            "unsaved 😀\r\n"
+        );
+        assert_eq!(
+            state.buffer(root, path).unwrap().draft.expected,
+            "disk before refresh"
+        );
+    }
+
+    #[test]
+    fn clean_direct_editor_adopts_external_change_without_a_phantom_conflict() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        state.loaded(root, path, "original".into(), true, true);
+        edit(&mut state, root, path, "original");
+        assert_eq!(
+            state.loaded(root, path, "external".into(), true, true),
+            "external"
+        );
+        assert!(!state.buffer(root, path).unwrap().stale);
+        assert!(state.editing(root, path));
+        assert!(!state.dirty(root, path));
+    }
+
+    #[test]
+    fn restoring_original_bytes_cleans_all_draft_consumers_and_late_checkpoints() {
+        let (_temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        // Exercise exact BOM, Unicode, CRLF/mixed newlines and final-newline policy.
+        for original in [
+            "\u{feff}한글 😀\r\nnext\n",
+            "no final newline 😀",
+            "",
+            "\r\n",
+        ] {
+            state.buffers.clear();
+            fs::write(root.join(path), original).unwrap();
+            let disk = pokarak_core::read_file(&root, path).unwrap();
+            state.loaded(&root, path, disk, true, true);
+            assert!(state.can_edit(&root, path)); // No activation action.
+            let index_before = git(&root, &["ls-files", "--stage", "--", "main.rs"]);
+            edit(&mut state, &root, path, &format!("{original}typed"));
+            assert!(state.dirty(&root, path));
+            assert_eq!(
+                state.buffer(&root, path).unwrap().status(),
+                "미저장 편집 · ⌘S 저장"
+            );
+            assert_eq!(state.buffer(&root, path).unwrap().save_label(), "● 저장");
+            state.persist().unwrap();
+            let older = state.drafts();
+            let old_generation = state.generation;
+            // Undo and a manual full-byte restoration both reach this Change path.
+            edit(&mut state, &root, path, original);
+            assert!(!state.dirty(&root, path));
+            assert!(state.can_edit(&root, path)); // Clean still accepts typing.
+            assert!(state.retained_text(&root, path).is_none());
+            assert!(state.analysis_drafts(&root).is_empty());
+            assert!(!state.has_draft_under(&root, path));
+            assert!(state.drafts().is_empty());
+            let buffer = state.buffer(&root, path).unwrap();
+            assert!(!buffer.stale && buffer.error.is_none());
+            assert_eq!(buffer.save_label(), "저장");
+            assert_eq!(buffer.status(), "파일 저장됨");
+            state.persist().unwrap();
+            state
+                .storage
+                .checkpoint(old_generation, &older, None)
+                .unwrap();
+            assert!(
+                CodeEdits::load_from(state.storage.path.clone())
+                    .buffers
+                    .is_empty()
+            );
+            assert_eq!(fs::read(root.join(path)).unwrap(), original.as_bytes());
+            assert_eq!(
+                git(&root, &["ls-files", "--stage", "--", "main.rs"]),
+                index_before
+            );
+        }
+    }
+
+    #[test]
+    fn restoring_original_does_not_hide_a_real_external_conflict() {
+        let (_temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        fs::write(root.join(path), "external\r\n").unwrap();
+        state.loaded(&root, path, "external\r\n".into(), true, true);
+        edit(&mut state, &root, path, "original 😀\r\n");
+        assert!(!state.dirty(&root, path));
+        assert!(state.stale(&root, path));
+        assert!(state.drafts().is_empty());
+        assert_eq!(
+            state.loaded(&root, path, "external\r\n".into(), true, true),
+            "external\r\n"
+        );
+        assert!(!state.stale(&root, path));
+        assert!(state.can_edit(&root, path));
+    }
+
+    #[test]
+    fn unavailable_binary_and_historical_sources_cannot_reactivate_retained_input() {
+        let (_temp, mut state, root) = comparison_fixture();
+        let path = Path::new("main.rs");
+        // Deleted/unreadable retains actual edits, but never allows new typing.
+        state.loaded(&root, path, "original 😀\r\n".into(), false, true);
+        assert!(state.dirty(&root, path));
+        assert!(!state.can_edit(&root, path));
+        state.loaded(&root, path, "binary\0data".into(), true, true);
+        assert!(!state.can_edit(&root, path));
+        state.loaded(&root, path, "historic\n".into(), true, false);
+        assert!(state.dirty(&root, path));
+        assert!(!state.can_edit(&root, path));
+        state.loaded(&root, path, "original 😀\r\n".into(), true, true);
+        assert!(state.can_edit(&root, path));
+        assert_eq!(
+            state.buffer(&root, path).unwrap().draft.text,
+            "my draft 😀\r\n"
+        );
+    }
+
+    #[test]
+    fn legacy_clean_checkpoint_is_not_restored_as_a_draft() {
+        let (_temp, state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        let draft = super::Draft {
+            key: FileKey::new(root, path).unwrap(),
+            expected: "unchanged\r\n".into(),
+            text: "unchanged\r\n".into(),
+        };
+        fs::create_dir_all(state.storage.path.parent().unwrap()).unwrap();
+        fs::write(&state.storage.path, serde_json::to_vec(&[draft]).unwrap()).unwrap();
+        let mut restored = CodeEdits::load_from(state.storage.path.clone());
+        assert!(restored.buffers.is_empty());
+        restored.loaded(root, path, "unchanged\r\n".into(), true, true);
+        assert!(restored.can_edit(root, path));
+        assert!(!restored.dirty(root, path));
+    }
+
+    #[test]
+    fn externally_deleted_or_unreadable_file_keeps_its_draft() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        state.loaded(root, path, "original".into(), true, true);
+        edit(&mut state, root, path, "unsaved");
+        let fallback = state.retained_text(root, path).unwrap();
+        assert_eq!(state.loaded(root, path, fallback, false, true), "unsaved");
+        assert!(state.buffer(root, path).unwrap().stale);
+        assert!(state.dirty(root, path));
+    }
+
+    #[test]
+    fn historical_deleted_binary_and_external_previews_do_not_enable_editing() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        assert_eq!(
+            state.loaded(root, path, "old commit".into(), true, false),
+            "old commit"
+        );
+        assert!(state.buffer(root, path).is_none());
+        state.loaded(root, path, "working file".into(), true, true);
+        edit(&mut state, root, path, "working file");
+        // Previously live, now a historical deletion preview.
+        state.loaded(root, path, "old commit".into(), false, false);
+        assert!(!state.editing(root, path));
+        assert!(state.buffer(root, path).is_none());
+        state.loaded(
+            root,
+            Path::new("/outside/dependency.rs"),
+            "dependency".into(),
+            true,
+            true,
+        );
+        assert!(
+            state
+                .buffer(root, Path::new("/outside/dependency.rs"))
+                .is_none()
+        );
+        assert!(FileKey::new(root, Path::new("../escape")).is_none());
+    }
+
+    #[test]
+    fn restarting_restores_exact_drafts_and_reenables_input_after_disk_validation() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("src/한글.kt");
+        state.loaded(root, path, "class A {}\r\n".into(), true, true);
+        state.loaded(root, Path::new("clean.rs"), "clean".into(), true, true);
+        edit(&mut state, root, path, "class 한글 { val x = \"😀\" }\r\n");
+        state.persist().unwrap();
+        let storage = state.storage.path.clone();
+        drop(state); // Reader entities and all project sessions can be gone.
+        let mut restored = CodeEdits::load_from(storage);
+        assert_eq!(restored.buffers.len(), 1);
+        assert!(!restored.editing(root, path)); // Revalidate the working file first.
+        assert_eq!(
+            restored.loaded(root, path, "class A {}\r\n".into(), true, true),
+            "class 한글 { val x = \"😀\" }\r\n"
+        );
+        assert_eq!(
+            restored.buffer(root, path).unwrap().draft.expected,
+            "class A {}\r\n"
+        );
+        assert!(restored.editing(root, path)); // No Edit activation, even after restart.
+        // A restored draft must also survive an external refresh.
+        assert_eq!(
+            restored.loaded(root, path, "external".into(), true, true),
+            "class 한글 { val x = \"😀\" }\r\n"
+        );
+        assert!(restored.buffer(root, path).unwrap().stale);
+    }
+
+    #[test]
+    fn successful_save_keeps_any_newer_input_dirty() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        state.loaded(root, path, "original".into(), true, true);
+        edit(&mut state, root, path, "submitted");
+        state
+            .buffers
+            .get_mut(&FileKey::new(root, path).unwrap())
+            .unwrap()
+            .saving = true;
+        edit(&mut state, root, path, "newer queued input");
+        let buffer = state
+            .buffers
+            .get_mut(&FileKey::new(root, path).unwrap())
+            .unwrap();
+        buffer.saved("submitted");
+        assert_eq!(buffer.draft.text, "newer queued input");
+        assert_eq!(buffer.draft.expected, "submitted");
+        assert!(buffer.dirty());
+        buffer.saved("newer queued input");
+        state.persist().unwrap();
+        assert!(
+            CodeEdits::load_from(state.storage.path.clone())
+                .buffers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn old_background_checkpoint_cannot_overwrite_close_flush() {
+        let (_temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        state.loaded(root, path, "original".into(), true, true);
+        edit(&mut state, root, path, "older draft");
+        let older = state.drafts();
+        state.generation = 1; // Background checkpoint was scheduled.
+        edit(&mut state, root, path, "latest before close");
+        state.persist().unwrap(); // Generation 2, synchronous close flush.
+        state.storage.checkpoint(1, &older, None).unwrap(); // Older task starts late.
+        let restored = CodeEdits::load_from(state.storage.path.clone());
+        assert_eq!(
+            restored.buffer(root, path).unwrap().draft.text,
+            "latest before close"
+        );
+    }
+
+    #[test]
+    fn checkpoint_failure_keeps_memory_draft_and_can_be_retried() {
+        let (temp, mut state) = state();
+        let root = Path::new("/fixture/worktree");
+        let path = Path::new("main.rs");
+        fs::write(temp.path().join("session"), "blocking regular file").unwrap();
+        state.loaded(root, path, "original".into(), true, true);
+        edit(&mut state, root, path, "unsaved");
+        assert!(state.persist().is_err());
+        assert!(state.storage_error.is_some());
+        assert_eq!(state.buffer(root, path).unwrap().draft.text, "unsaved");
+        fs::remove_file(temp.path().join("session")).unwrap();
+        state.persist().unwrap();
+        assert!(state.storage_error.is_none());
+        assert_eq!(
+            CodeEdits::load_from(state.storage.path.clone())
+                .buffer(root, path)
+                .unwrap()
+                .draft
+                .text,
+            "unsaved"
+        );
+    }
+
+    #[test]
+    fn malformed_draft_storage_is_reported_and_never_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("code-drafts.json");
+        fs::write(&storage, b"unreadable previous draft").unwrap();
+        let mut state = CodeEdits::load_from(storage.clone());
+        assert!(state.unreadable_storage && state.storage_error.is_some());
+        assert!(state.persist().is_err());
+        assert_eq!(fs::read(&storage).unwrap(), b"unreadable previous draft");
+    }
+
+    // Authored temporary repository only; no user/global configuration, hooks,
+    // remotes, staging or commits are involved in either save path.
+    fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    #[test]
+    fn real_save_changes_only_working_file_and_external_conflict_retains_draft() {
+        let (temp, mut state) = state();
+        let root = temp.path().join("authored repository");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = Path::new("hello.rs");
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join(path), "before\r\n").unwrap();
+        // A separate session directory is outside the inspected repository.
+        assert!(!state.storage.path.starts_with(&root));
+        state.loaded(&root, path, "before\r\n".into(), true, true);
+        edit(&mut state, &root, path, "after 😀\r\n");
+        let draft = state.buffer(&root, path).unwrap().draft.clone();
+        let index_before = git(&root, &["ls-files", "--stage", "--", "hello.rs"]);
+        pokarak_core::operations::save_file(&root, path, &draft.expected, &draft.text).unwrap();
+        state
+            .buffers
+            .get_mut(&draft.key)
+            .unwrap()
+            .saved(&draft.text);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "after 😀\r\n");
+        assert_eq!(
+            git(&root, &["ls-files", "--stage", "--", "hello.rs"]),
+            index_before
+        );
+        assert!(!state.dirty(&root, path));
+        edit(&mut state, &root, path, "unsaved next edit");
+        fs::write(root.join(path), "external writer").unwrap();
+        let draft = state.buffer(&root, path).unwrap().draft.clone();
+        assert!(
+            pokarak_core::operations::save_file(&root, path, &draft.expected, &draft.text).is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            "external writer"
+        );
+        assert!(state.dirty(&root, path));
+        assert_eq!(
+            state.loaded(&root, path, "external writer".into(), true, true),
+            "unsaved next edit"
+        );
+        fs::remove_file(root.join(path)).unwrap();
+        assert!(
+            pokarak_core::operations::save_file(&root, path, &draft.expected, &draft.text).is_err()
+        );
+        state.persist().unwrap();
+        assert_eq!(
+            CodeEdits::load_from(state.storage.path.clone())
+                .buffer(&root, path)
+                .unwrap()
+                .draft
+                .text,
+            "unsaved next edit"
+        );
+        assert!(git(&root, &["ls-files", "--stage", "--", "hello.rs"]).is_empty());
+        assert!(!root.join(".git/refs/heads/main").exists());
+    }
+    #[test]
+    fn folder_move_guard_keeps_dirty_descendants_and_isolates_worktree() {
+        let (_temp, mut state, root) = comparison_fixture();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/dirty.rs"), "disk\n").unwrap();
+        std::fs::write(root.join("src/clean.rs"), "clean\n").unwrap();
+        state.loaded(
+            &root,
+            Path::new("src/dirty.rs"),
+            "disk\n".into(),
+            true,
+            true,
+        );
+        state.loaded(
+            &root,
+            Path::new("src/clean.rs"),
+            "clean\n".into(),
+            true,
+            true,
+        );
+        edit(
+            &mut state,
+            &root,
+            Path::new("src/dirty.rs"),
+            "retained draft\n",
+        );
+        assert!(state.has_draft_under(&root, Path::new("src")));
+        assert!(!state.has_draft_under(&root.join("other"), Path::new("src")));
+        assert!(!state.has_draft_under(&root, Path::new("src/clean.rs")));
+        state.forget_clean_under(&root, Path::new("src"));
+        assert_eq!(
+            state
+                .buffer(&root, Path::new("src/dirty.rs"))
+                .unwrap()
+                .draft
+                .text,
+            "retained draft\n"
+        );
+        assert!(state.buffer(&root, Path::new("src/clean.rs")).is_none());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/dirty.rs")).unwrap(),
+            "disk\n"
+        );
     }
 }

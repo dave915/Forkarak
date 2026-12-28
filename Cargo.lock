@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "pokarak"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4833,7 +4833,7 @@ dependencies = [
 
 [[package]]
 name = "pokarak-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "ignore",
@@ -4847,7 +4847,7 @@ dependencies = [
 
 [[package]]
 name = "pokarak-navigation"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "flate2",
